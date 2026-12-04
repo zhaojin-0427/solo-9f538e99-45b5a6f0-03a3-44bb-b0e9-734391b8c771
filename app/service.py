@@ -13,8 +13,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import solver
-from .models import Act, Decision, LedgerEntry, Line, Passage, Reading, Review, WordSense
-from .schemas import ActImport, DecisionIn, LedgerIn, ReviewIn
+from .models import (
+    Act,
+    Decision,
+    LedgerEntry,
+    Line,
+    Passage,
+    PrompterCard,
+    Reading,
+    Review,
+    WordSense,
+)
+from .schemas import ActImport, CardSwitchIn, DecisionIn, LedgerIn, ReviewIn
 
 
 class ApiError(Exception):
@@ -117,6 +127,24 @@ def ledger_dict(e: LedgerEntry) -> dict[str, Any]:
         "stale": bool(e.stale),
         "created_at": iso(e.created_at),
         "updated_at": iso(e.updated_at),
+    }
+
+
+def card_dict(card: PrompterCard) -> dict[str, Any]:
+    """序列化提词卡；快照内容原样返回（换卡成功时的唱词与读法，不可变）。"""
+    snap = card.snapshot or {}
+    return {
+        "card_id": card.id,
+        "card_number": card.card_number,
+        "status": card.status,
+        "act_code": card.act.code if card.act is not None else None,
+        "passage_code": card.passage.code if card.passage is not None else None,
+        "passage_title": card.passage.title if card.passage is not None else None,
+        "ledger_version": card.ledger_version,
+        "rhyme_group": card.ledger_rhyme_group or "",
+        "lines": list(snap.get("lines", [])),
+        "created_at": iso(card.created_at),
+        "replaced_at": iso(card.replaced_at),
     }
 
 
@@ -818,3 +846,256 @@ def list_acts(db: Session) -> list[dict[str, Any]]:
             "created_at": iso(a.created_at),
         })
     return out
+
+
+# ---------------------------------------------------------------------------
+# 合排提词卡（PrompterCard）：按唱段换卡
+# ---------------------------------------------------------------------------
+
+def _get_current_card(db: Session, act: Act) -> Optional[PrompterCard]:
+    return db.scalar(
+        select(PrompterCard)
+        .where(PrompterCard.act_id == act.id, PrompterCard.status == "current")
+        .order_by(PrompterCard.id.desc())
+    )
+
+
+def _find_card_in_act(db: Session, act: Act,
+                      card_number: str) -> Optional[PrompterCard]:
+    return db.scalar(
+        select(PrompterCard)
+        .where(PrompterCard.act_id == act.id,
+               PrompterCard.card_number == card_number)
+        .order_by(PrompterCard.id.desc())
+    )
+
+
+def _build_card_snapshot(passage: Passage, entry: LedgerEntry) -> dict[str, Any]:
+    """按句序构造换卡快照：每句记录换卡时的唱词与入账读法。
+
+    并逐句核对入账读法是否仍合该句平仄；任一句找不到合平仄的入账读法时
+    抛 409（no_tone_matching_reading），不发卡。
+    """
+    line_views: list[dict[str, Any]] = []
+    tone_blockers: list[dict[str, Any]] = []
+    for ln in sorted(passage.lines, key=lambda x: (x.order_index, x.id)):
+        required = solver.normalize_tone(ln.required_tone)
+        decision = ln.sense.decision
+        reading = decision.reading if decision is not None else None
+        tone_matches = reading is not None and reading.tone == required
+        line_views.append({
+            "line_code": ln.code,
+            "order": ln.order_index,
+            "text": ln.text or "",
+            "sense_code": ln.sense.code,
+            "word": ln.sense.word,
+            "required_tone": required,
+            "tone_matches": tone_matches,
+            "reading": reading_dict(reading) if reading is not None else None,
+        })
+        if not tone_matches:
+            tone_blockers.append({
+                "line_code": ln.code,
+                "text": ln.text or "",
+                "sense_code": ln.sense.code,
+                "word": ln.sense.word,
+                "required_tone": required,
+                "current_reading": reading_dict(reading) if reading is not None else None,
+                "reason": "no_decision" if reading is None else "tone_mismatch",
+            })
+
+    if tone_blockers:
+        raise ApiError(
+            409, "no_tone_matching_reading",
+            f"唱段 {passage.code} 有 {len(tone_blockers)} 句找不到合平仄的入账读法；"
+            f"换卡受阻，提词员当前卡照用。请编校更正定音并重新入账后再换卡。",
+            extra={
+                "passage_code": passage.code,
+                "blocked_lines": tone_blockers,
+            },
+        )
+
+    return {
+        "passage_code": passage.code,
+        "passage_title": passage.title or "",
+        "rhyme_group": entry.rhyme_group or "",
+        "ledger_version": entry.version,
+        "lines": line_views,
+    }
+
+
+def _issue_card(db: Session, act: Act, passage: Passage, entry: LedgerEntry,
+                snapshot: dict[str, Any], reviewer: Optional[str]) -> PrompterCard:
+    """发一张新当前卡：折内序号 +1，旧当前卡转为 replaced。"""
+    now = datetime.now(timezone.utc)
+    old_current = _get_current_card(db, act)
+    if old_current is not None:
+        old_current.status = "replaced"
+        old_current.replaced_at = now
+
+    act.card_seq = (act.card_seq or 0) + 1
+    card = PrompterCard(
+        act_id=act.id,
+        passage_id=passage.id,
+        card_seq=act.card_seq,
+        card_number=f"KA-{act.card_seq:04d}",
+        status="current",
+        ledger_version=entry.version,
+        ledger_rhyme_group=entry.rhyme_group or "",
+        snapshot=snapshot,
+    )
+    db.add(card)
+    db.flush()
+    return card
+
+
+def switch_card(db: Session, payload: CardSwitchIn) -> dict[str, Any]:
+    """提词员按唱段换卡主流程。
+
+    受阻（目标段未入账 / 入账已过期 / 某句无合平仄入账读法 / 卡号失效 /
+    新版入账且选择保留当前卡）时抛 409 或 404，不写任何卡片，
+    错误负载带回当前卡，提词员手里的当前卡照用。
+    """
+    passage = get_passage(db, payload.passage_code)
+    act = passage.act
+    current = _get_current_card(db, act)
+
+    # ---- 卡号校验 -------------------------------------------------------
+    # 该折已有当前卡时，必须提交与之一致的卡号；卡号已被换掉或不存在都拒绝。
+    if current is not None:
+        if not payload.current_card_number:
+            raise ApiError(
+                409, "current_card_required",
+                f"折 {act.code} 已有当前卡 {current.card_number}，"
+                f"换卡须提交手里的当前卡号；本次未换卡，当前卡照用。",
+                extra={"current_card": card_dict(current)},
+            )
+        if payload.current_card_number != current.card_number:
+            held = _find_card_in_act(db, act, payload.current_card_number)
+            if held is None:
+                raise ApiError(
+                    404, "card_not_found",
+                    f"卡号 {payload.current_card_number!r} 在折 {act.code} 中不存在；"
+                    f"换卡被拒绝，当前卡 {current.card_number} 照用。",
+                    extra={"current_card": card_dict(current)},
+                )
+            raise ApiError(
+                409, "card_superseded",
+                f"卡号 {payload.current_card_number} 已被换掉"
+                f"（现状态 {held.status}），不能再用于换卡；"
+                f"当前有效卡为 {current.card_number}，请改用当前卡号重试。",
+                extra={
+                    "held_card": card_dict(held),
+                    "current_card": card_dict(current),
+                },
+            )
+    elif payload.current_card_number:
+        # 折内没有任何当前卡（理论上只剩“全被替换”不可能；此处防御）：
+        held = _find_card_in_act(db, act, payload.current_card_number)
+        if held is None:
+            raise ApiError(
+                404, "card_not_found",
+                f"卡号 {payload.current_card_number!r} 在折 {act.code} 中不存在；"
+                f"换卡被拒绝。",
+            )
+        raise ApiError(
+            409, "card_superseded",
+            f"卡号 {payload.current_card_number} 已被换掉（现状态 {held.status}），"
+            f"且折内无当前卡；换卡被拒绝。",
+            extra={"held_card": card_dict(held)},
+        )
+
+    # ---- 入账状态校验 ---------------------------------------------------
+    entry = db.scalar(select(LedgerEntry).where(LedgerEntry.passage_id == passage.id))
+    if entry is None:
+        raise ApiError(
+            409, "passage_not_ledgered",
+            f"目标唱段 {passage.code} 尚未入账，无快照可制卡；换卡受阻，当前卡照用。"
+            f"请编校先 POST /api/passages/{passage.code}/ledger 入账。",
+            extra={"passage_code": passage.code,
+                   "current_card": card_dict(current) if current else None},
+        )
+    if entry.stale:
+        raise ApiError(
+            409, "ledger_stale",
+            f"目标唱段 {passage.code} 的入账（v{entry.version}）已过期："
+            f"其后牵连分量内有定音被更正。换卡受阻，当前卡照用；"
+            f"请编校重新入账刷新版本后再换卡。",
+            extra={
+                "passage_code": passage.code,
+                "stale_ledger_version": entry.version,
+                "current_card": card_dict(current) if current else None,
+            },
+        )
+
+    # ---- 新版入账冲突判定（换卡落库前目标段已重新入账） -----------------
+    reissued = False
+    previous_number = current.card_number if current is not None else None
+    if current is not None and entry.version > current.ledger_version:
+        if payload.reissue_policy == "keep_current":
+            raise ApiError(
+                409, "ledger_version_advanced",
+                f"目标唱段 {passage.code} 在当前卡 {current.card_number}"
+                f"（基于入账 v{current.ledger_version}）之后已有新版入账"
+                f"v{entry.version}；按要求保留当前卡，未换卡。"
+                f"请提词员确认后用当前卡号重试换卡。",
+                extra={
+                    "passage_code": passage.code,
+                    "current_ledger_version": current.ledger_version,
+                    "latest_ledger_version": entry.version,
+                    "current_card": card_dict(current),
+                },
+            )
+        reissued = True
+
+    # ---- 逐句平仄核对并构造不可变快照 -----------------------------------
+    snapshot = _build_card_snapshot(passage, entry)
+
+    card = _issue_card(db, act, passage, entry, snapshot, payload.reviewer)
+    db.commit()
+    db.refresh(card)
+
+    return {
+        "ok": True,
+        "card": card_dict(card),
+        "reissued": reissued,
+        "previous_card_number": previous_number,
+        "previous_ledger_version": current.ledger_version if current is not None else None,
+        "target_ledger_version": entry.version,
+        "note": (payload.note or ""),
+    }
+
+
+def get_current_card(db: Session, act_code: str) -> dict[str, Any]:
+    act = get_act(db, act_code)
+    current = _get_current_card(db, act)
+    if current is None:
+        raise ApiError(
+            404, "card_not_found",
+            f"折 {act.code} 还没有换过卡，暂无当前卡",
+        )
+    return {"act_code": act.code, "card": card_dict(current)}
+
+
+def get_card_by_number(db: Session, card_number: str) -> dict[str, Any]:
+    card = db.scalar(select(PrompterCard).where(
+        PrompterCard.card_number == card_number).order_by(PrompterCard.id.desc()))
+    if card is None:
+        raise ApiError(404, "card_not_found", f"卡号 {card_number!r} 不存在")
+    return card_dict(card)
+
+
+def list_cards(db: Session, act_code: str) -> dict[str, Any]:
+    act = get_act(db, act_code)
+    cards = list(db.scalars(
+        select(PrompterCard)
+        .where(PrompterCard.act_id == act.id)
+        .order_by(PrompterCard.id)
+    ).all())
+    current = next((c for c in cards if c.status == "current"), None)
+    return {
+        "act_code": act.code,
+        "count": len(cards),
+        "current_card_number": current.card_number if current else None,
+        "cards": [card_dict(c) for c in cards],
+    }

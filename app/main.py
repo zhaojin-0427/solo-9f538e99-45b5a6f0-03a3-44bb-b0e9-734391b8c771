@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from . import service
 from .database import Base, make_engine, make_session_factory
-from .schemas import ActImport, DecisionIn, LedgerIn, ReviewIn
+from .schemas import ActImport, CardSwitchIn, DecisionIn, LedgerIn, ReviewIn
 
 API_PREFIX = "/api"
 
@@ -32,7 +32,9 @@ def create_app(database_url: str | None = None) -> FastAPI:
             "- 同一词义跨唱段只能用同一读法；\n"
             "- 唱段—词义二分图的连通分量即“直接/间接共用词义”的牵连单元；\n"
             "- 无解时返回 409 与牵连唱段，保留原定音；\n"
-            "- 一处核对中时，其他连通分量的唱段仍可先确认入账。"
+            "- 一处核对中时，其他连通分量的唱段仍可先确认入账；\n"
+            "- 合排时提词员可按唱段换卡（POST /api/cards/switch），"
+            "卡面为换卡成功时按句序的唱词与入账读法不可变快照。"
         ),
     )
 
@@ -88,6 +90,10 @@ def create_app(database_url: str | None = None) -> FastAPI:
                 "GET  /api/senses/{sense_code} 词义详情",
                 "POST /api/passages/{passage_code}/ledger 唱段确认入账",
                 "GET  /api/acts/{act_code}/ledger 折内入账记录",
+                "POST /api/cards/switch 合排换卡：提交目标唱段与当前卡号，按句快照制卡",
+                "GET  /api/acts/{act_code}/cards/current 查询折内当前提词卡（不可变快照）",
+                "GET  /api/cards/{card_number} 按卡号查卡",
+                "GET  /api/acts/{act_code}/cards 折内全部提词卡（含已替换卡）",
             ],
         }
 
@@ -169,6 +175,32 @@ def create_app(database_url: str | None = None) -> FastAPI:
               summary="查看一折戏的入账记录")
     def list_ledger(act_code: str, db: Session = Depends(get_db)) -> dict[str, Any]:
         return service.list_ledger(db, act_code)
+
+    # ---- 合排提词卡 ------------------------------------------------------
+
+    @app.post(f"{API_PREFIX}/cards/switch", tags=["合排提词卡"],
+               summary="提词员按唱段换卡：提交目标唱段与手里的当前卡号，按句快照制卡",
+               response_description="换卡成功返回新当前卡；受阻返回 409/404 并回带当前卡")
+    def switch_card(payload: CardSwitchIn,
+                    db: Session = Depends(get_db)) -> dict[str, Any]:
+        return service.switch_card(db, payload)
+
+    @app.get(f"{API_PREFIX}/acts/{{act_code}}/cards/current",
+             tags=["合排提词卡"],
+             summary="查询折内当前提词卡（返回换卡成功时的唱词与读法快照）")
+    def get_current_card(act_code: str,
+                         db: Session = Depends(get_db)) -> dict[str, Any]:
+        return service.get_current_card(db, act_code)
+
+    @app.get(f"{API_PREFIX}/acts/{{act_code}}/cards", tags=["合排提词卡"],
+             summary="列出折内全部提词卡（含已被替换的历史卡）")
+    def list_cards(act_code: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+        return service.list_cards(db, act_code)
+
+    @app.get(f"{API_PREFIX}/cards/{{card_number}}", tags=["合排提词卡"],
+             summary="按卡号查询一张提词卡（当前卡或历史卡）")
+    def get_card(card_number: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+        return service.get_card_by_number(db, card_number)
 
     return app
 

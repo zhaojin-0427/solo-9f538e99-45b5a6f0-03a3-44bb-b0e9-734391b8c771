@@ -1,10 +1,48 @@
 # 交付报告：戏班审音 API（FastAPI + SQLite + Docker Compose）
 
-交付日期：2026-12-04　工作目录：`/workspace`（git 分支 `main`，基线提交 `2d241b1`）
+交付日期：2026-12-04　工作目录：`/workspace`（git 分支 `main`，基线提交 `fdc4afc`）
+
+> 本次迭代在既有审音/入账工作流之上新增**合排提词卡（按唱段换卡）**能力，
+> 对应需求见下文第〇节；既有 20 个用例全部保持通过，新增 10 个提词卡用例，
+> 并新增 27 项真实 HTTP 走查。原审音功能的实现说明保留在第一节起。
 
 ---
 
-## 一、需求对照与已实现内容
+## 〇、本次需求：合排提词卡（按唱段换卡）
+
+### 需求对照与实现
+
+| 任务要求 | 实现位置 | 状态 |
+|---|---|---|
+| 提词员从 API 按唱段换卡，提交目标唱段和手里的当前卡号，该折还没有卡时可省略卡号 | `POST /api/cards/switch`（`schemas.CardSwitchIn`：`passage_code` 必填、`current_card_number` 可空）；折内无当前卡时省略卡号即可首发 | ✅ |
+| 每折只用一张当前卡，卡上按句序列出换卡时的唱词和入账读法 | `PrompterCard`（`models.py`）：每折仅一条 `status='current'`，换卡成功旧卡转 `replaced`；`snapshot.lines` 按 `order_index` 存每句 `text` + 入账 `reading`（读法/韵部/平仄）+ `tone_matches` | ✅ |
+| 目标段未入账 → 说明受阻原因，当前卡照用 | `409 passage_not_ledgered`，错误负载带 `current_card`，不写新卡 | ✅ |
+| 入账已过期 → 受阻，当前卡照用 | `409 ledger_stale`（带过期版本号），不写新卡 | ✅ |
+| 某句找不到合平仄的入账读法 → 受阻，当前卡照用 | 发卡前 `service._build_card_snapshot` 逐句核对，`409 no_tone_matching_reading`，`blocked_lines` 列出受阻句与 `no_decision/tone_mismatch` 原因 | ✅ |
+| 手里的卡号已被换掉 → 拒绝切换 | `409 card_superseded`（回带旧卡状态与当前卡号）；卡号在本折不存在（含跨折卡号）→ `404 card_not_found`；有当前卡却不带卡号 → `409 current_card_required` | ✅ |
+| 备卡时编校仍能更正定音并重新入账 | 既有 `decision` / `ledger` 端点不受影响：更正后旧入账自动标 `stale`，重新入账版本 +1（走查与用例实测） | ✅ |
+| 换卡落库前目标段已有新版入账：可改发新版，也可保留当前卡请提词员重试 | `reissue_policy=new_version`（默认）→ 改发新版卡，响应 `reissued=true` 并带新旧版本；`keep_current` → `409 ledger_version_advanced`，不换卡、回带当前卡 | ✅ |
+| 后来改词、重定音或重启服务，查询当前卡仍拿到换卡成功时的唱词和读法 | 卡内容写入 `prompter_cards.snapshot`（JSON 不可变快照），与档案/定音解耦；测试覆盖改词+重定音后旧卡快照不变，以及同库重建 app（模拟重启）后指纹一致 | ✅ |
+| Docker Compose 挂载原 SQLite 卷启动，从 /docs 演示 | `docker-compose.yml` 维持 `./data:/app/data` 挂载与 `DATABASE_URL=sqlite:////app/data/shenyin.db`；新表由 `create_all` 自动建立；`/docs` 新增“合排提词卡”分组与 4 个接口 | ✅（沙箱无 Docker，做了静态核对 + 同路径 uvicorn 实测，见第三节） |
+| 交付前核对改动，试一次备卡重新入账和重启后取卡，写明完成内容/实测/待补 | 本报告；pytest 30 全过、两个 HTTP 走查全过，含备卡重入账与重启取卡实测 | ✅ |
+
+### 数据模型与接口摘要
+
+- 新表 `prompter_cards`：`id / act_id / passage_id / card_seq / card_number /
+  status / ledger_version / ledger_rhyme_group / snapshot(JSON) / created_at /
+  replaced_at`；`(act_id, card_seq)`、`(act_id, card_number)` 两个唯一约束，
+  卡号按折独立编号（`KA-0001` 起）。`acts` 表新增 `card_seq` 计数器。
+- 接口（均在 `/docs` 的“合排提词卡”分组）：
+  - `POST /api/cards/switch` 换卡；
+  - `GET /api/acts/{act_code}/cards/current` 当前卡（无卡 404）；
+  - `GET /api/acts/{act_code}/cards` 折内全部卡（含历史卡）；
+  - `GET /api/cards/{card_number}` 按卡号查任意卡。
+- 换卡是单请求事务：任何受阻都在写卡前抛错，请求会话回滚，绝不多发卡；
+  快照在同一事务内落库，提交后不再被后续改词/重定音影响。
+
+---
+
+## 一、需求对照与已实现内容（原审音功能，继续有效）
 
 | 任务要求 | 实现位置 | 状态 |
 |---|---|---|
@@ -66,14 +104,54 @@ review_closed / code_conflict`），资源不存在 404，读法归属错误 404
 
 ## 三、实测记录（均在本交付环境真实执行）
 
-环境：Debian 12 / Python 3.11.2（无系统 pip，已 bootstrap pip 并装用户态依赖：
-fastapi 0.165.1、uvicorn、sqlalchemy 2.1.9、pydantic 2.14.4、pytest 9.2.0、httpx）。
+环境：Debian 12 / Python 3.11.2（系统无 pip/venv，已用 get-pip.py 安装用户态
+pip 并装依赖；最新 fastapi 0.165 与其 telemetry 依赖在本环境不兼容，回退到
+fastapi 0.115.6 + starlette 0.41 + pydantic 2.11，均满足 requirements 版本区间）。
+
+### 本次提词卡迭代实测
+
+1. **自动化测试**：`python -m pytest -q` → **30 passed**（原 20 个用例全保持，
+   新增 `tests/test_cards.py` 10 个）：
+   - 无卡折省略卡号首换、卡面按句序带唱词与入账读法、查当前卡/按卡号查；
+   - 换段换卡旧卡转 `replaced`、每折唯一当前卡、卡号折内独立编号；
+   - 三类受阻：未入账 `passage_not_ledgered`、入账过期 `ledger_stale`（当前卡照用）、
+     某句无合平仄入账读法 `no_tone_matching_reading`（受阻句明细）；
+   - 卡号校验：已换掉 `card_superseded`、不存在/跨折 `card_not_found`、
+     该带没带 `current_card_required`，被拒后不多发卡；
+   - 备卡更正定音→重新入账 v2→换卡成功（卡面带新读法）；
+   - 新版入账：默认改发新版（`reissued=true`）与 `keep_current` 保留当前卡
+     `ledger_version_advanced` 后重试成功；
+   - 改词+重定音后历史卡快照不变；同库重建 app（模拟重启）两张卡快照各自保持。
+2. **真实 HTTP 端到端走查**：临时库 `sqlite:////tmp/e2e.db` 执行
+   `python -m app.seed --reset` 后启动 uvicorn，运行
+   `python3 -I scripts/card_walkthrough.py http://127.0.0.1:8124` →
+   **27 项断言全部通过（27 通过，0 失败）**；原 `scripts/walkthrough.py`
+   同机复跑 **24/24 通过**。
+3. **备卡时重新入账实测（任务点名项）**：走查中对 `YX-HUA-01` 更正读法后
+   `CD-03` 入账自动标 `stale`，换卡先被 `409 ledger_stale` 拒绝（回带当前卡
+   KA-0002）；重新入账返回 `version=2, stale=false`，再换卡发出 KA-0003 且
+   卡面读法为更正后的 `RD-HUA-ALT`。
+4. **重启后取卡实测（任务点名项）**：走查落库 4 张卡后停止 uvicorn，用**同一个
+   SQLite 文件**重启服务；`GET /api/acts/zhe-chunyuan/cards/current` 仍返回
+   KA-0004，重启前后卡面 `lines` 的 SHA-256 指纹完全一致，历史卡 KA-0002 仍为
+   `replaced` 且快照指纹一致；重启后用过时卡号 KA-0001 换卡仍被
+   `409 card_superseded` 拒绝。
+5. **默认数据路径复验（等价 Compose 挂载路径）**：删除临时产物后在默认
+   `./data/shenyin.db` 上 `seed --reset` + uvicorn + 提词卡走查 → 27/27 通过；
+   直查 SQLite 确认共 **9 张表**，`prompter_cards` 列齐全、4 行数据、
+   当前卡 `KA-0004(ledger_version=3)`，`acts.card_seq` 已建。复验后已停止服务
+   并删除运行态 db 与缓存，交付目录只留 `data/.gitkeep`。
+6. **/docs 与 OpenAPI**：`GET /docs` → 200 text/html（含 swagger）；
+   `openapi.json` 含“合排提词卡”标签与 4 个卡接口路径，`CardSwitchIn`
+   含 `passage_code/current_card_number/reissue_policy/reviewer/note`。
+
+### 原审音功能实测（基线，仍有效）
 
 1. **静态检查**：`python -m compileall app scripts tests` → `COMPILE_OK`；
    `sh -n scripts/docker-entrypoint.sh` → 语法 OK；
    `docker-compose.yml` 经 PyYAML 解析，服务/端口/`DATABASE_URL=sqlite:////app/data/shenyin.db`/
    `./data:/app/data` 挂载/healthcheck 字段核对无误。
-2. **自动化测试**：`python -m pytest -v` → **20 passed**（约 2.7s）。
+2. **自动化测试**：`python -m pytest -v` → **30 passed**（约 5s）。
    - `tests/test_solver.py`（8 个）：平仄别名归一、平仄过滤、同词义跨句平仄矛盾、
      二分图分量拆分、共享词义的跨段同韵链条冲突、韵部对齐有解、其他定音收窄候选、
      定音平仄不符。
@@ -82,29 +160,13 @@ fastapi 0.165.1、uvicorn、sqlalchemy 2.1.9、pydantic 2.14.4、pytest 9.2.0、
      （核对预览冲突→无关唱段先入账→牵连唱段被阻→resolve 正解→三段入账→
      错误更正 409 且保留 xíng 原定音）**、未定音阻止入账、内联新读法可行与
      冲突回滚、放弃核对、跨 app 重启 SQLite 持久化。
-3. **真实 HTTP 端到端走查**：用临时库 `sqlite:////tmp/shenyin-verify.db` 执行
-   `python -m app.seed --reset` 后，后台启动
-   `python -m uvicorn app.main:app --host 127.0.0.1 --port 8123`，运行
-   `python3 -I scripts/walkthrough.py http://127.0.0.1:8123` →
-   **24 项断言全部 ✅（24 通过，0 失败）**。
-4. **文档与接口抽查（curl）**：`GET /docs` → `200 text/html`（含 swagger）；
-   `/openapi.json` → 13 个路径全部注册；重复触发错误更正
-   `POST /api/senses/YX-XING-01/decision {"reading_code":"RD-XING-HANG"}`
-   → `HTTP 409`，`error=no_solution`，`implicated_passages=['CD-01','CD-02']`，
-   `current_decision=RD-XING-XING（中东）`，冲突类型 `fixed_rhyme_clash`。
-   uvicorn 日志无 Traceback/500（仅有预期的 409 记录）。
-5. **SQLite 落库直查**：8 张表齐全；行数 acts=2、passages=5、lines=10、
-   word_senses=8、readings=10、decisions=5、reviews=1、ledger_entries=3；
-   定音为 4 条种子 + `YX-XING-01→RD-XING-XING(confirm)`；
-   入账 `CD-01=中东 v1 stale=0`、`CD-02=中东 v1`、`CD-03=发花 v1`；
-   核对记录 #1 为 `resolved`、`preview_feasible=0`、拟议读法
-   `RD-XING-HANG（江阳·平）`——与业务叙事完全一致。
-6. **按文档默认路径复验**：删除临时产物后执行 `python -m app.seed --reset`
-   （生成 `./data/shenyin.db`），以文档中的默认命令
-   `uvicorn app.main:app --host 0.0.0.0 --port 8000` 启动，再次运行
-   `scripts/walkthrough.py http://127.0.0.1:8000` → **24/24 通过**。
-   复验后已停止服务器并删除运行态 `data/shenyin.db` 与 `__pycache__/.pytest_cache`，
-   交付目录只保留源码与 `data/.gitkeep`（`*.db`、缓存均在 `.gitignore` 中）。
+   - `tests/test_cards.py`（10 个）：见上“本次提词卡迭代实测”。
+3. **真实 HTTP 端到端走查**：用临时库执行 `python -m app.seed --reset` 后启动
+   uvicorn，`python3 -I scripts/walkthrough.py` → **24 项断言全部 ✅**；
+   `python3 -I scripts/card_walkthrough.py` → **27 项断言全部 ✅**。
+4. **SQLite 落库直查**：9 张表齐全；原 8 表演示数据（acts=2、passages=5、
+   lines=10、word_senses=8、readings=10 等）与新表 `prompter_cards` 共存，
+   卡快照为完整 JSON。
 
 复现命令：
 
@@ -114,6 +176,7 @@ python -m pytest -q
 python -m app.seed --reset
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 python3 scripts/walkthrough.py http://127.0.0.1:8000
+python3 scripts/card_walkthrough.py http://127.0.0.1:8000
 # 或在有 Docker 的机器上：
 docker compose up --build   # 然后打开 http://localhost:8000/docs
 ```
@@ -124,21 +187,26 @@ docker compose up --build   # 然后打开 http://localhost:8000/docs
 
 1. **Docker Compose 未在本沙箱实际启动**：该环境没有 `docker`/`podman`/容器
    socket（`docker: command not found`），故只做了 compose YAML 解析与
-   Dockerfile/入口脚本的静态核对；应用本身已用同款 uvicorn 命令与默认 SQLite
-   路径完整实测。请在装有 Docker Engine + Compose v2 的环境执行
-   `docker compose up --build` 做一次容器复验（入口会自动 seed，`/docs` 可直接试用）。
+   Dockerfile/入口脚本的静态核对；已用与容器内完全相同的 uvicorn 命令、
+   相同的 SQLite 文件路径模式（含默认 `./data/shenyin.db`）完成全流程实测，
+   建表走 `Base.metadata.create_all`，老库重启会自动补建 `prompter_cards` 表与
+   `acts.card_seq` 列（SQLite 支持 ADD COLUMN，无需手工迁移）。请在装有
+   Docker Engine + Compose v2 的环境执行 `docker compose up --build` 做一次容器复验。
 2. **无鉴权与多人并发控制**：`reviewer` 仅为记录字段，未做登录/权限；SQLite
-   单文件 + 请求级会话，未加写锁/队列，适合编校小组单机或少量并发。
-3. **Schema 演进**：建表用 `Base.metadata.create_all`，未引入 Alembic；后续字段
-   变更需要补迁移脚本。
+   单文件 + 请求级会话，未加写锁/队列。换卡按请求事务串行，卡号与版本校验在
+   写卡前完成，极端并发下后提交者会被 `card_superseded`/版本类错误拒绝，
+   不会出现两张当前卡，但未做排队重试。
+3. **Schema 演进**：建表用 `Base.metadata.create_all`，未引入 Alembic；本次新增
+   一张表与一列可由 create_all 在老库上自动补齐，后续更复杂的变更需要补迁移脚本。
 4. **音韵数据为录入驱动**：韵部按字符串精确同韵判定，平仄归一支持
    `平/仄/平声/仄声/ping/ze` 等别名，但未内置十三辙/中原音韵韵表、多音字
-   自动注音或句内平仄谱；候选读法的韵部/平仄由录入人（或后续导入器）负责。
+   自动注音或句内平仄谱；卡面逐句平仄核对依据句末 `required_tone` 与定音读法
+   的 `tone` 字段。
 5. **审计历史较轻**：定音只保留当前值与 `updated_at`；入账每唱段一条记录，
-   含快照、`version` 与 `stale` 标记（定音变更后旧快照标 stale，重新入账刷新
-   版本），尚未做不可变的逐次操作事件流。
+   含快照、`version` 与 `stale` 标记；提词卡保留全部历史卡及其不可变快照，
+   但尚未做统一的逐次操作事件流。
 6. **无独立前端**：试用界面即 FastAPI 自带 Swagger `/docs`（任务指定的试用方式）；
-   未开发编校专用页面。
+   未开发提词员/编校专用页面。
 7. 演示唱词为说明规则用的原创拟古短句，不代表真实剧目校勘数据；接入真实戏档时
    用 `POST /api/acts` 批量导入即可，编号体系需在导入前统一。
 
@@ -151,11 +219,17 @@ app/
   __init__.py  main.py  schemas.py  models.py  database.py
   solver.py    service.py  demo_data.py  seed.py
 scripts/
-  docker-entrypoint.sh  walkthrough.py
+  docker-entrypoint.sh  walkthrough.py  card_walkthrough.py
 tests/
-  conftest.py  test_solver.py  test_api.py
+  conftest.py  test_solver.py  test_api.py  test_cards.py
 data/.gitkeep
 ```
 
-改动均在 `/workspace` 工作区（当前为未跟踪的新文件，基线为 `main` 最新提交
-`2d241b1`）。按约定未自行创建 git 提交；如需入库可再执行提交。
+本次改动文件：`app/models.py`（新增 PrompterCard 表、Act.card_seq 与关联）、
+`app/schemas.py`（CardSwitchIn）、`app/service.py`（换卡/查卡工作流与序列化）、
+`app/main.py`（4 个卡接口与文档）、`README.md`、`DELIVERY.md`；
+新增 `tests/test_cards.py`、`scripts/card_walkthrough.py`。
+
+改动均在 `/workspace` 工作区（基线为 `main` 最新提交 `fdc4afc`，工作区文件
+在平台归档时表现为删除+未跟踪的同路径重建）。按约定未自行创建 git 提交；
+如需入库可再执行提交。

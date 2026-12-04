@@ -20,7 +20,8 @@ API：录入每句唱词、句末词的**词义编号**与所需**平仄**，为
 | 候选读法 Reading | `reading`、`rhyme_group`（韵部）、`tone`（平仄） | 一个词义可有多个候选（异读/争议读法） |
 | 定音 Decision | `reading_id`、`action=confirm/correct` | 编校确认或更正后的唯一读法，存入 SQLite |
 | 核对 Review | `status=open/resolved/abandoned` | 标记“一处在核对”，可带拟议读法并预览 |
-| 入账 LedgerEntry | 每唱段一条，含韵部与定音快照 | 唱段确认入账记录 |
+| 入账 LedgerEntry | 每唱段一条，含韵部与定音快照 | 唱段确认入账记录，定音变更后旧快照标 `stale`，重新入账版本 +1 |
+| 提词卡 PrompterCard | 卡号（折内唯一）、按句序的唱词+入账读法快照 | 合排时提词员手里的**当前卡**；换卡成功即不可变，改词/重定音/重启不影响 |
 
 **求解原理（连通分量 = 牵连单元）**：把“唱段”和“词义”作为二分图两侧节点、
 “某句使用某词义”作为边。段内同韵 + 共享词义同读法的等式约束沿图传递，因此
@@ -131,6 +132,72 @@ python3 scripts/walkthrough.py http://127.0.0.1:8000
 
 ---
 
+## 4b. 合排提词卡（按唱段换卡）
+
+合排时提词员通过 API **按唱段换卡**：提交目标唱段编号和手里的当前卡号，
+服务把换卡落库那一刻的唱词与入账读法逐句快照成一张新卡；**每折只保留一张
+当前卡**，换卡成功后旧卡转 `replaced`（历史卡仍可按卡号查询）。
+
+### 请求
+
+`POST /api/cards/switch`
+
+```json
+{
+  "passage_code": "CD-01",
+  "current_card_number": "KA-0002",
+  "reissue_policy": "new_version",
+  "reviewer": "提词员甲"
+}
+```
+
+- 目标折**还没有卡**时，`current_card_number` 可省略；已有当前卡则必须带对卡号。
+- 卡号在折内唯一，格式 `KA-0001`、`KA-0002`……，每折独立编号。
+- 卡上按**句序**列出每句换卡时的 `text`（唱词）与 `reading`（入账读法，
+  含读法、韵部、平仄），并带 `tone_matches` 标记。
+
+### 受阻规则（均不发卡，错误负载回带当前卡，当前卡照用）
+
+| 情形 | 状态码 / error | 说明 |
+|---|---|---|
+| 目标唱段未入账 | `409 passage_not_ledgered` | 请编校先入账 |
+| 入账已过期（其后定音被更正，快照 `stale`） | `409 ledger_stale` | 请编校重新入账刷新版本 |
+| 某句找不到合平仄的入账读法 | `409 no_tone_matching_reading` | 负载 `blocked_lines` 列出受阻句及原因（`no_decision`/`tone_mismatch`） |
+| 手里卡号已被换掉 | `409 card_superseded` | 回带该卡状态与当前卡号 |
+| 卡号在本折不存在 | `404 card_not_found` | 卡号按折隔离，别折的卡号同样 404 |
+| 已有当前卡却未带卡号 | `409 current_card_required` | — |
+
+### 备卡与新版入账
+
+- 备卡阶段编校仍可更正定音（`POST /api/senses/{code}/decision`）并重新入账
+  （`POST /api/passages/{code}/ledger`）：旧入账标 `stale`、重新入账后版本 +1。
+- 若目标段在**换卡落库前**已有新版入账（入账版本号 > 当前卡所基于的版本）：
+  - `reissue_policy=new_version`（默认）：**改发新版卡**，响应 `reissued=true`，
+    带 `previous_card_number` 与新旧版本号；
+  - `reissue_policy=keep_current`：返回 `409 ledger_version_advanced`，
+    **保留当前卡不换**，请提词员用当前卡号重试。
+
+### 快照不可变与查询
+
+卡片内容写入 `prompter_cards.snapshot`（JSON）后不再随档案变化：后来改词、
+重定音或重启服务，查询当前卡仍拿到**换卡成功时**的唱词与读法；历史卡保留
+各自换卡时刻的快照。
+
+| 方法 & 路径 | 作用 |
+|---|---|
+| `POST /api/cards/switch` | 按唱段换卡（见上） |
+| `GET /api/acts/{act_code}/cards/current` | 查折内当前卡（无卡 404） |
+| `GET /api/acts/{act_code}/cards` | 折内全部卡（含已替换历史卡） |
+| `GET /api/cards/{card_number}` | 按卡号查任意一张卡 |
+
+自动化走查（库为种子状态、服务已启动时）：
+
+```bash
+python3 scripts/card_walkthrough.py http://127.0.0.1:8000
+```
+
+---
+
 ## 5. 主要接口
 
 | 方法 & 路径 | 作用 |
@@ -146,6 +213,10 @@ python3 scripts/walkthrough.py http://127.0.0.1:8000
 | `GET /api/senses/{code}` | 词义详情（候选、当前定音、开放核对） |
 | `POST /api/passages/{code}/ledger` | 唱段确认入账（核对状态/定音/可行性三道检查；重复确认幂等；定音变更后旧快照标记 `stale`，再次确认刷新版本） |
 | `GET /api/acts/{code}/ledger` | 折内入账记录与快照 |
+| `POST /api/cards/switch` | 合排按唱段换卡：校验卡号与入账状态，按句快照制卡；受阻回带当前卡 |
+| `GET /api/acts/{code}/cards/current` | 查折内当前提词卡（不可变快照） |
+| `GET /api/acts/{code}/cards` | 折内全部提词卡（含已替换卡） |
+| `GET /api/cards/{card_number}` | 按卡号查卡 |
 | `GET /health`、`GET /api` | 健康检查、接口目录 |
 
 ### 录入请求示例
@@ -191,7 +262,10 @@ curl -X POST http://localhost:8000/api/acts -H 'Content-Type: application/json' 
 错误码还有：`review_in_progress`（409，含 `checking_senses`）、
 `unset_senses`（409，含 `missing_senses`）、`review_closed`（409）、
 `not_found`（404）、`reading_not_found`（404）、`code_conflict`（409）；
-请求体校验失败由 FastAPI 返回 422。
+提词卡相关：`passage_not_ledgered`（409）、`ledger_stale`（409）、
+`no_tone_matching_reading`（409，含 `blocked_lines`）、`card_superseded`（409）、
+`current_card_required`（409）、`ledger_version_advanced`（409）、
+`card_not_found`（404）；请求体校验失败由 FastAPI 返回 422。
 
 ---
 
@@ -199,15 +273,18 @@ curl -X POST http://localhost:8000/api/acts -H 'Content-Type: application/json' 
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest -q          # 20 个用例：求解器规则 + API 全流程 + 持久化
+python -m pytest -q          # 30 个用例：求解器规则 + API 全流程 + 提词卡换卡 + 持久化
 ```
 
 `tests/test_solver.py` 覆盖平仄过滤、跨句矛盾、连通分量拆分、同韵链条冲突、
 定音钉韵冲突等；`tests/test_api.py` 用临时 SQLite + TestClient 覆盖录入校验、
 审计候选、核对/隔离入账/确认/错误更正保留原定音、内联新读法事务回滚、
-跨进程重启持久化与 `/docs`。
+跨进程重启持久化与 `/docs`；`tests/test_cards.py` 覆盖提词卡首次换卡/换段替换、
+未入账/入账过期/平仄不合格三类受阻、过时与未知卡号拒绝、备卡重新入账、
+新版入账改发或保留当前卡、改词重定音与重启后的快照不可变。
 
-`scripts/walkthrough.py` 是对**真实 uvicorn 进程**的 24 项 HTTP 断言走查
+`scripts/walkthrough.py` 是对**真实 uvicorn 进程**的 24 项 HTTP 断言走查；
+`scripts/card_walkthrough.py` 是提词卡工作流的 27 项 HTTP 断言走查
 （本仓库交付前已实测全部通过，见 `DELIVERY.md`）。
 
 ## 7. 目录结构
@@ -215,17 +292,18 @@ python -m pytest -q          # 20 个用例：求解器规则 + API 全流程 + 
 ```
 app/
   main.py        # FastAPI 工厂、路由、异常处理
-  schemas.py     # Pydantic 录入/决策 schema 与校验
-  models.py      # SQLAlchemy ORM（8 张表）
+  schemas.py     # Pydantic 录入/决策/换卡 schema 与校验
+  models.py      # SQLAlchemy ORM（9 张表，含 prompter_cards）
   database.py    # 引擎/会话/SQLite 地址
   solver.py      # 纯约束求解：平仄过滤、连通分量、韵部交集、冲突诊断
-  service.py     # 录入 upsert、审计组装、定音/核对/入账工作流与事务
+  service.py     # 录入 upsert、审计组装、定音/核对/入账/换卡工作流与事务
   demo_data.py   # 两折演示戏档（原创拟古唱词）
   seed.py        # 幂等种子脚本（--reset 可重建）
 scripts/
   docker-entrypoint.sh
-  walkthrough.py # 真实 HTTP 端到端走查
-tests/           # pytest 单元 + API 测试
+  walkthrough.py     # 真实 HTTP 端到端走查（审音工作流）
+  card_walkthrough.py # 真实 HTTP 端到端走查（合排提词卡）
+tests/           # pytest 单元 + API + 提词卡测试
 Dockerfile  docker-compose.yml  requirements.txt  requirements-dev.txt
 ```
 
@@ -233,7 +311,8 @@ Dockerfile  docker-compose.yml  requirements.txt  requirements-dev.txt
 
 - 韵部按录入字符串精确匹配，未内置韵书/十三辙映射与多音字自动注音；
 - 平仄为句末单字二分类（平/仄），未建模句内平仄谱；
-- 暂无鉴权与多编校并发锁（SQLite 单文件、请求级会话）；
+- 暂无鉴权与多编校并发锁（SQLite 单文件、请求级会话）；换卡按请求事务串行，
+  极端并发下后提交者会因卡号/版本校验失败而被拒，不会发出两张当前卡；
 - 定音/入账保留当前状态与快照，未做完整的操作审计历史（入账快照有版本号与
-  `stale` 标记）；
+  `stale` 标记；提词卡保留全部历史卡及其不可变快照，但未做操作事件流）；
 - 表结构由 `Base.metadata.create_all` 建立，未引入 Alembic 迁移。

@@ -181,3 +181,37 @@ class LedgerIn(BaseModel):
 
     reviewer: Optional[str] = Field(default=None, description="入账编校")
     note: Optional[str] = Field(default=None)
+
+
+class CardSwitchIn(BaseModel):
+    """提词员按唱段换卡请求。
+
+    提交目标唱段与手里的当前卡号；目标折还没有任何卡时可省略卡号。
+    """
+
+    passage_code: str = Field(..., min_length=1,
+                              description="目标唱段编号，如 CD-01")
+    current_card_number: Optional[str] = Field(
+        default=None,
+        description="提词员手里的当前卡号；该折还没有卡时可省略")
+    reissue_policy: Optional[Literal["new_version", "keep_current"]] = Field(
+        default="new_version",
+        description="目标唱段在换卡落库前已出现新版入账时的处置："
+                    "new_version=改发新版卡（默认）；keep_current=保留当前卡并请提词员重试")
+    reviewer: Optional[str] = Field(default=None, description="提词员/操作人（仅记录）")
+    note: Optional[str] = Field(default=None, description="备注")
+
+    @field_validator("passage_code")
+    @classmethod
+    def _strip_passage(cls, v: str) -> str:
+        return v.strip()
+
+    @model_validator(mode="after")
+    def _normalize(self) -> "CardSwitchIn":
+        if self.current_card_number is not None:
+            self.current_card_number = self.current_card_number.strip() or None
+        if self.reviewer is not None:
+            self.reviewer = self.reviewer.strip() or None
+        if self.note is not None:
+            self.note = self.note.strip() or None
+        return self

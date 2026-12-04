@@ -33,6 +33,9 @@ class Act(Base):
     code: Mapped[str] = mapped_column(String(64), unique=True, index=True,
                                       comment="折戏编号")
     title: Mapped[str] = mapped_column(String(200), default="", comment="折戏名称")
+    card_seq: Mapped[int] = mapped_column(
+        Integer, default=0,
+        comment="本折提词卡序号计数器：换卡成功一次 +1，卡号在折内唯一")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     passages: Mapped[list["Passage"]] = relationship(
@@ -42,6 +45,10 @@ class Act(Base):
     senses: Mapped[list["WordSense"]] = relationship(
         back_populates="act", cascade="all, delete-orphan",
         order_by="WordSense.code",
+    )
+    prompter_cards: Mapped[list["PrompterCard"]] = relationship(
+        back_populates="act", cascade="all, delete-orphan",
+        order_by="PrompterCard.id",
     )
 
 
@@ -67,6 +74,10 @@ class Passage(Base):
     ledger_entry: Mapped["LedgerEntry | None"] = relationship(
         back_populates="passage", cascade="all, delete-orphan",
         uselist=False,
+    )
+    prompter_cards: Mapped[list["PrompterCard"]] = relationship(
+        back_populates="passage", cascade="all, delete-orphan",
+        order_by="PrompterCard.id",
     )
 
 
@@ -214,3 +225,43 @@ class LedgerEntry(Base):
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
     passage: Mapped[Passage] = relationship(back_populates="ledger_entry")
+
+
+class PrompterCard(Base):
+    """提词卡（合排时提词员手里的“当前卡”）。
+
+    每折只保留一张当前卡（``status='current'``）；换卡成功后旧卡转为
+    ``replaced``。卡内容是换卡落库时对唱词与入账读法的**不可变快照**
+    （JSON 列），此后编校改词、重定音或服务重启都不影响已发卡片：
+    查询当前卡仍返回换卡成功那一刻的唱词与读法。
+    """
+
+    __tablename__ = "prompter_cards"
+    __table_args__ = (
+        UniqueConstraint("act_id", "card_seq", name="uq_card_act_seq"),
+        UniqueConstraint("act_id", "card_number", name="uq_card_act_number"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    act_id: Mapped[int] = mapped_column(
+        ForeignKey("acts.id", ondelete="CASCADE"), index=True)
+    passage_id: Mapped[int] = mapped_column(
+        ForeignKey("passages.id", ondelete="CASCADE"), index=True)
+    card_seq: Mapped[int] = mapped_column(Integer, comment="折内发卡序号，从 1 开始")
+    card_number: Mapped[str] = mapped_column(String(64), index=True,
+                                             comment="提词卡号（折内唯一）")
+    status: Mapped[str] = mapped_column(
+        String(16), default="current", index=True,
+        comment="current=当前卡；replaced=已被后续换卡替换")
+    ledger_version: Mapped[int] = mapped_column(
+        Integer, comment="发卡时目标唱段的入账版本")
+    ledger_rhyme_group: Mapped[str] = mapped_column(
+        String(64), default="", comment="发卡时入账快照的统一韵部")
+    snapshot: Mapped[dict] = mapped_column(
+        JSON, comment="换卡落库时的不可变快照：按句序的唱词与入账读法")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    replaced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+
+    act: Mapped[Act] = relationship(back_populates="prompter_cards")
+    passage: Mapped[Passage] = relationship(back_populates="prompter_cards")
